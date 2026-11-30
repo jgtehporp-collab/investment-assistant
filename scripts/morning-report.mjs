@@ -4,7 +4,7 @@
 // 필요 환경변수: DATA_GO_KR_KEY (URL-encoded), FRED_API_KEY, KRX_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 
 import { nowKst, toYyyymmdd, addMonths, isWeekend, isHoliday, isFirstBusinessDayOfWeek, fetchJson, sendTelegramMessage } from "./lib/dateKst.mjs";
-import { getRecentTradingDays, buildOversoldList } from "./lib/rsiScreener.mjs";
+import { getRecentTradingDays, buildOversoldList, combineMarketOversoldLists } from "./lib/rsiScreener.mjs";
 import { buildUsIpoOverheatSignal, buildKrIpoOverheatSignal } from "./lib/ipoOverheat.mjs";
 
 const DATA_GO_KR_KEY = process.env.DATA_GO_KR_KEY;
@@ -302,28 +302,37 @@ ${krSection}`;
 
 async function sendOversoldScreener(today, dateLabel) {
   const tradingDates = await getRecentTradingDays(DATA_GO_KR_KEY, today, 30);
-  const sections = [];
+  const listsByMarket = {};
+  const failedMarkets = [];
 
   try {
-    const kospiList = await buildOversoldList({ market: "KOSPI", krxApiKey: KRX_API_KEY, tradingDates });
-    sections.push(formatOversoldSection("코스피", kospiList));
+    listsByMarket["코스피"] = await buildOversoldList({ market: "KOSPI", krxApiKey: KRX_API_KEY, tradingDates });
   } catch (err) {
     console.error(`RSI스크리너 코스피 실패: ${err.message}`);
-    sections.push("코스피: 조회 실패");
+    failedMarkets.push("코스피");
   }
 
   try {
-    const kosdaqList = await buildOversoldList({ market: "KOSDAQ", krxApiKey: KRX_API_KEY, tradingDates });
-    sections.push(formatOversoldSection("코스닥", kosdaqList));
+    listsByMarket["코스닥"] = await buildOversoldList({ market: "KOSDAQ", krxApiKey: KRX_API_KEY, tradingDates });
   } catch (err) {
+    // 코스닥은 KRX 데이터셋 권한이 없을 때가 있어(401) 조용히 생략하고 코스피만으로라도 보냄
     console.error(`RSI스크리너 코스닥 스킵(권한 또는 조회 실패): ${err.message}`);
-    // 코스닥 KRX 데이터셋 권한이 아직 없을 수 있어 조용히 생략 (코스피 결과는 그대로 전송)
+    failedMarkets.push("코스닥");
   }
 
-  if (sections.length === 0) return;
-  const screenerMessage = `${dateLabel} 주간 과매도(RSI14≤30) 스크리너 (시총 1조원 이상 또는 시총순위 300위 이내)
+  if (Object.keys(listsByMarket).length === 0) return;
 
-${sections.join("\n\n")}`;
+  const combined = combineMarketOversoldLists(listsByMarket, { minPerMarket: 3, maxResults: 10 });
+  if (combined.length === 0) return;
+
+  const lines = combined.map(
+    (r, i) =>
+      `${i + 1}. [${r.market}] ${r.name}(${r.code}) RSI ${r.rsi.toFixed(1)} | 시총 ${fmtJo(r.mktCap)} | 전일 ${fmtPct(r.flucRt)}`
+  );
+  const failNote = failedMarkets.length > 0 ? `\n\n(${failedMarkets.join(", ")} 조회 실패 — 가능한 시장만 반영)` : "";
+  const screenerMessage = `${dateLabel} 주간 과매도(RSI14≤30) 스크리너 (시총 1조원 이상 또는 시총순위 300위 이내, 시장별 최소 3종목 보장)
+
+${lines.join("\n")}${failNote}`;
   console.log(screenerMessage);
   try {
     await sendTelegramMessage(TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, screenerMessage);
@@ -331,15 +340,6 @@ ${sections.join("\n\n")}`;
   } catch (err) {
     console.error(`오버솔드 스크리너 전송 실패: ${err.message}`);
   }
-}
-
-function formatOversoldSection(marketLabel, list) {
-  if (list.length === 0) return `[${marketLabel}] 조건에 해당하는 종목 없음`;
-  const lines = list.map(
-    (r, i) =>
-      `${i + 1}. ${r.name}(${r.code}) RSI ${r.rsi.toFixed(1)} | 시총 ${fmtJo(r.mktCap)} | 전일 ${fmtPct(r.flucRt)}`
-  );
-  return `[${marketLabel}]\n${lines.join("\n")}`;
 }
 
 main().catch((err) => {

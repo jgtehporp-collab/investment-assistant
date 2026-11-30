@@ -126,3 +126,22 @@ export async function buildOversoldList({
   results.sort((a, b) => a.rsi - b.rsi);
   return results.slice(0, maxResults);
 }
+
+/**
+ * 시장별 oversold 리스트(buildOversoldList 결과, 이미 rsi 오름차순)를 하나로 합쳐 상위
+ * maxResults종목을 뽑되, 각 시장에서 최소 minPerMarket종목은 보장(해당 시장에 그만큼
+ * 종목이 없으면 있는 만큼만). 나머지 자리는 시장 구분 없이 RSI 낮은 순으로 채움.
+ * listsByMarket: { "코스피": [...], "코스닥": [...] }
+ */
+export function combineMarketOversoldLists(listsByMarket, { minPerMarket = 3, maxResults = 10 } = {}) {
+  const guaranteed = [];
+  const remainder = [];
+  for (const [market, list] of Object.entries(listsByMarket)) {
+    list.slice(0, minPerMarket).forEach((r) => guaranteed.push({ ...r, market }));
+    list.slice(minPerMarket).forEach((r) => remainder.push({ ...r, market }));
+  }
+  remainder.sort((a, b) => a.rsi - b.rsi);
+  const combined = [...guaranteed, ...remainder].slice(0, maxResults);
+  combined.sort((a, b) => a.rsi - b.rsi);
+  return combined;
+}
