@@ -200,6 +200,11 @@ async function main() {
   const KOFIA_BASE = "https://apis.data.go.kr/1160100/service/GetKofiaStatisticsInfoService";
   const INDEX_BASE = "https://apis.data.go.kr/1160100/service/GetMarketIndexInfoService";
 
+  // INDEX_BASE(GetMarketIndexInfoService)는 2026-12 무렵부터 "서비스가 존재하지 않거나
+  // 폐기됨"(NO_OPENAPI_SERVICE_ERROR)을 내기 시작함 — 제공기관이 해당 오퍼레이션을
+  // 내린 것으로 보임(KRX Open API의 idx/kospi_dd_trd·kosdaq_dd_trd로 이전 필요,
+  // 별도 권한 신청 전까지는 미해결). 이 3개가 실패해도 나머지 지표는 보내지도록
+  // 개별적으로 null 처리.
   const dataGoKrJobs = [
     () => buildMetric({ baseUrl: KOFIA_BASE, operation: "getSecuritiesMarketTotalCapitalInfo", field: "invrDpsgAmt", begin, end: today, label: "예탁금" }),
     () => buildMetric({ baseUrl: KOFIA_BASE, operation: "getGrantingOfCreditBalanceInfo", field: "crdTrFingWhl", begin, end: today, label: "신용잔고" }),
@@ -208,7 +213,14 @@ async function main() {
     () => buildMetric({ baseUrl: INDEX_BASE, operation: "getStockMarketIndex", field: "lstgMrktTotAmt", extraParams: "&idxNm=%EC%BD%94%EC%8A%A4%ED%94%BC", begin, end: today, label: "코스피시가총액" }),
   ];
   // data.go.kr가 동시 요청에 취약해 보여(임의의 호출이 간헐적으로 실패) 동시성을 2로 제한
-  const [deposit, credit, kospi, kosdaq, kospiMktCap] = await mapWithConcurrency(dataGoKrJobs, 2, (job) => job());
+  const [deposit, credit, kospi, kosdaq, kospiMktCap] = await mapWithConcurrency(dataGoKrJobs, 2, async (job) => {
+    try {
+      return await job();
+    } catch (err) {
+      console.error(`개장전 리포트 지표 조회 실패(건너뜀): ${err.message}`);
+      return null;
+    }
+  });
 
   // 폴리마켓 조회는 KRX 대량 호출(아래) 전에 먼저 끝내둔다.
   // KRX 쪽에서 ~90회 가까운 연쇄 호출이 이어지는데, 그 뒤에 전혀 다른 호스트로
@@ -222,8 +234,11 @@ async function main() {
     fedLine = "FOMC 예측(폴리마켓): 조회 실패";
   }
 
-  const samsungHynixSeries = await fetchSamsungHynixCombinedCapSeries(kospiMktCap.series.map((r) => r.date));
-  const samjeonNixRatio = buildRatioMetric(samsungHynixSeries, kospiMktCap.series);
+  let samjeonNixRatio = null;
+  if (kospiMktCap) {
+    const samsungHynixSeries = await fetchSamsungHynixCombinedCapSeries(kospiMktCap.series.map((r) => r.date));
+    samjeonNixRatio = buildRatioMetric(samsungHynixSeries, kospiMktCap.series);
+  }
 
   const fredSeries = await fetchFredDaily("DGS10", addMonths(today, -1), today, "미국채10년");
   if (fredSeries.length === 0) throw new Error("[미국채10년] FRED 데이터 없음");
@@ -237,19 +252,36 @@ async function main() {
   const krwUsdPrev = krwUsdSeries[1] ?? null;
   const krwUsdDayChangePct = krwUsdPrev ? pctChange(krwUsd.value, krwUsdPrev.value) : null;
 
-  const ratio = buildRatioMetric(credit.series, deposit.series);
+  const ratio = deposit && credit ? buildRatioMetric(credit.series, deposit.series) : null;
 
   const dateLabel = `${today.getUTCFullYear()}.${String(today.getUTCMonth() + 1).padStart(2, "0")}.${String(today.getUTCDate()).padStart(2, "0")}`;
 
+  const depositLine = deposit
+    ? `주식예탁금잔액 ${fmtJo(deposit.value)}(전일비 ${fmtPct(deposit.dayChangePct)}, 3개월평균비 ${fmtPct(deposit.avg3mChangePct)})`
+    : "주식예탁금잔액 조회 실패";
+  const creditLine =
+    credit && ratio
+      ? `신용잔고잔액 ${fmtJo(credit.value)}(예탁금잔액대비 ${ratio.value.toFixed(1)}%[전일비 ${fmtPctP(ratio.dayChangePp)}, 3개월평균비 ${fmtPctP(ratio.avg3mChangePp)}], 전일비 ${fmtPct(credit.dayChangePct)}, 3개월평균비 ${fmtPct(credit.avg3mChangePct)})`
+      : "신용잔고잔액 조회 실패";
+  const kospiLine = kospi
+    ? `코스피 일평균거래대금 ${fmtJo(kospi.value)}(전일비 ${fmtPct(kospi.dayChangePct)}, 3개월평균비 ${fmtPct(kospi.avg3mChangePct)})`
+    : "코스피 일평균거래대금 조회 실패";
+  const kosdaqLine = kosdaq
+    ? `코스닥 일평균거래대금 ${fmtJo(kosdaq.value)}(전일비 ${fmtPct(kosdaq.dayChangePct)}, 3개월평균비 ${fmtPct(kosdaq.avg3mChangePct)})`
+    : "코스닥 일평균거래대금 조회 실패";
+  const samjeonNixLine = samjeonNixRatio
+    ? `삼전닉스비중 : ${samjeonNixRatio.value.toFixed(1)}%(전일대비 ${fmtPctP(samjeonNixRatio.dayChangePp)}, 3개월평균비 ${fmtPctP(samjeonNixRatio.avg3mChangePp)})`
+    : "삼전닉스비중 : 조회 실패(코스피시가총액 조회 실패)";
+
   const message = `${dateLabel} 개장전 정보 말씀드립니다.
 
-주식예탁금잔액 ${fmtJo(deposit.value)}(전일비 ${fmtPct(deposit.dayChangePct)}, 3개월평균비 ${fmtPct(deposit.avg3mChangePct)})
-신용잔고잔액 ${fmtJo(credit.value)}(예탁금잔액대비 ${ratio.value.toFixed(1)}%[전일비 ${fmtPctP(ratio.dayChangePp)}, 3개월평균비 ${fmtPctP(ratio.avg3mChangePp)}], 전일비 ${fmtPct(credit.dayChangePct)}, 3개월평균비 ${fmtPct(credit.avg3mChangePct)})
-코스피 일평균거래대금 ${fmtJo(kospi.value)}(전일비 ${fmtPct(kospi.dayChangePct)}, 3개월평균비 ${fmtPct(kospi.avg3mChangePct)})
-코스닥 일평균거래대금 ${fmtJo(kosdaq.value)}(전일비 ${fmtPct(kosdaq.dayChangePct)}, 3개월평균비 ${fmtPct(kosdaq.avg3mChangePct)})
+${depositLine}
+${creditLine}
+${kospiLine}
+${kosdaqLine}
 미 10년물 국채금리 ${us10y.value.toFixed(2)}%(전일비 ${fmtPctP(us10yDayChangePp)})
 원/달러 ${krwUsd.value.toFixed(1)}원(전일비 ${fmtPct(krwUsdDayChangePct)})
-삼전닉스비중 : ${samjeonNixRatio.value.toFixed(1)}%(전일대비 ${fmtPctP(samjeonNixRatio.dayChangePp)}, 3개월평균비 ${fmtPctP(samjeonNixRatio.avg3mChangePp)})${fedLine ? `\n${fedLine}` : ""}`;
+${samjeonNixLine}${fedLine ? `\n${fedLine}` : ""}`;
 
   console.log(message);
   await sendTelegramMessage(TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, message);
