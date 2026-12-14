@@ -124,20 +124,6 @@ function shiftDaysYyyymmdd(dateStr, deltaDays) {
   return toYyyymmddFromDate(shifted);
 }
 
-/** 코스피지수 종가 시계열(오름차순) — data.go.kr는 기간조회를 지원해 한 번에 가져올 수 있음 */
-async function fetchKospiCloses(dataGoKrKey, fromDateStr, toDateStr) {
-  const url =
-    `https://apis.data.go.kr/1160100/service/GetMarketIndexInfoService/getStockMarketIndex?serviceKey=${dataGoKrKey}` +
-    `&numOfRows=200&pageNo=1&resultType=json&beginBasDt=${fromDateStr}&endBasDt=${toDateStr}&idxNm=%EC%BD%94%EC%8A%A4%ED%94%BC`;
-  const data = await fetchJson(url, "IPO과열신호 코스피지수");
-  const items = data?.response?.body?.items?.item;
-  const list = Array.isArray(items) ? items : items ? [items] : [];
-  return list
-    .map((it) => ({ date: it.basDt, close: Number(it.clpr) }))
-    .filter((r) => Number.isFinite(r.close))
-    .sort((a, b) => (a.date < b.date ? -1 : 1));
-}
-
 /** targetDateStr 당일에 476000 데이터가 없으면(휴장 등) 최대 maxLookbackDays일 전까지 하루씩 거슬러 조회 */
 async function fetchKrEtfCloseNear(krxApiKey, targetDateStr, maxLookbackDays = 10) {
   let cursor = targetDateStr;
@@ -155,17 +141,17 @@ async function fetchKrEtfCloseNear(krxApiKey, targetDateStr, maxLookbackDays = 1
   return null;
 }
 
-/** today(KST Date)를 기준으로 국내 IPO 시장 과열 신호(현대 UNICORN 포스트IPO 액티브 vs 코스피)를 계산 */
-export async function buildKrIpoOverheatSignal(dataGoKrKey, krxApiKey, today) {
+/**
+ * today(KST Date)를 기준으로 국내 IPO 시장 과열 신호(현대 UNICORN 포스트IPO 액티브 vs 코스피)를 계산.
+ * kospiSeries: {date, close} 오름차순 배열(scripts/lib/krxIndexHistory.mjs의 seriesFor(history, "코스피")
+ * 결과를 그대로 넘기면 됨 — data.go.kr 기간조회 API 폐기로 이 함수가 직접 받아오지 않음).
+ */
+export async function buildKrIpoOverheatSignal(kospiSeries, krxApiKey, today) {
   const todayStr = toYyyymmddFromDate(today);
   const weekAgoStr = shiftDaysYyyymmdd(todayStr, -7);
   const targetDates = [todayStr, shiftYyyymmdd(todayStr, -3), weekAgoStr, shiftYyyymmdd(weekAgoStr, -3)];
-  const kospiFrom = shiftDaysYyyymmdd(targetDates.reduce((a, b) => (a < b ? a : b)), -10);
 
-  const [etfPoints, kospiSeries] = await Promise.all([
-    Promise.all(targetDates.map((d) => fetchKrEtfCloseNear(krxApiKey, d))),
-    fetchKospiCloses(dataGoKrKey, kospiFrom, todayStr),
-  ]);
+  const etfPoints = await Promise.all(targetDates.map((d) => fetchKrEtfCloseNear(krxApiKey, d)));
   const [etfToday, etfToday3mAgo, etfWeekAgo, etfWeekAgo3mAgo] = etfPoints;
 
   function ret(latest, base) {

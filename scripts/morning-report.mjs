@@ -3,9 +3,16 @@
 // 계산 후 텔레그램으로 직접 전송까지 수행 (MCP 커넥터 불필요).
 // 필요 환경변수: DATA_GO_KR_KEY (URL-encoded), FRED_API_KEY, KRX_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 
+import { readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { nowKst, toYyyymmdd, addMonths, isWeekend, isHoliday, isFirstBusinessDayOfWeek, fetchJson, sendTelegramMessage } from "./lib/dateKst.mjs";
 import { getRecentTradingDays, buildOversoldList, combineMarketOversoldLists } from "./lib/rsiScreener.mjs";
 import { buildUsIpoOverheatSignal, buildKrIpoOverheatSignal } from "./lib/ipoOverheat.mjs";
+import { updateIndexHistory, seriesFor } from "./lib/krxIndexHistory.mjs";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const INDEX_HISTORY_PATH = join(__dirname, "..", "data", "kospi-kosdaq-index-history.json");
 
 const DATA_GO_KR_KEY = process.env.DATA_GO_KR_KEY;
 const FRED_API_KEY = process.env.FRED_API_KEY;
@@ -146,6 +153,21 @@ async function fetchFedRateOutlook(today) {
   return { monthLabel, ddayLabel, hike, hold, cut };
 }
 
+/** series가 오름차순(과거->최신) [{date, value}]일 때 buildMetric과 동일한 모양으로 변환 */
+function metricFromSeries(series) {
+  if (series.length === 0) return null;
+  const latest = series[series.length - 1];
+  const prev = series[series.length - 2] ?? null;
+  const avg3m = threeMonthAvg(series, latest.date);
+  return {
+    date: latest.date,
+    value: latest.value,
+    dayChangePct: prev ? pctChange(latest.value, prev.value) : null,
+    avg3mChangePct: avg3m ? pctChange(latest.value, avg3m) : null,
+    series,
+  };
+}
+
 async function buildMetric({ baseUrl, operation, field, extraParams, begin, end, label }) {
   const series = await fetchDailySeries({ baseUrl, operation, field, extraParams, begin, end, label });
   if (series.length === 0) throw new Error(`[${label}] 데이터 없음: ${operation}${extraParams}`);
@@ -198,22 +220,13 @@ async function main() {
 
   const begin = addMonths(today, -4);
   const KOFIA_BASE = "https://apis.data.go.kr/1160100/service/GetKofiaStatisticsInfoService";
-  const INDEX_BASE = "https://apis.data.go.kr/1160100/service/GetMarketIndexInfoService";
 
-  // INDEX_BASE(GetMarketIndexInfoService)는 2026-12 무렵부터 "서비스가 존재하지 않거나
-  // 폐기됨"(NO_OPENAPI_SERVICE_ERROR)을 내기 시작함 — 제공기관이 해당 오퍼레이션을
-  // 내린 것으로 보임(KRX Open API의 idx/kospi_dd_trd·kosdaq_dd_trd로 이전 필요,
-  // 별도 권한 신청 전까지는 미해결). 이 3개가 실패해도 나머지 지표는 보내지도록
-  // 개별적으로 null 처리.
   const dataGoKrJobs = [
     () => buildMetric({ baseUrl: KOFIA_BASE, operation: "getSecuritiesMarketTotalCapitalInfo", field: "invrDpsgAmt", begin, end: today, label: "예탁금" }),
     () => buildMetric({ baseUrl: KOFIA_BASE, operation: "getGrantingOfCreditBalanceInfo", field: "crdTrFingWhl", begin, end: today, label: "신용잔고" }),
-    () => buildMetric({ baseUrl: INDEX_BASE, operation: "getStockMarketIndex", field: "trPrc", extraParams: "&idxNm=%EC%BD%94%EC%8A%A4%ED%94%BC", begin, end: today, label: "코스피거래대금" }),
-    () => buildMetric({ baseUrl: INDEX_BASE, operation: "getStockMarketIndex", field: "trPrc", extraParams: "&idxNm=%EC%BD%94%EC%8A%A4%EB%8B%A5", begin, end: today, label: "코스닥거래대금" }),
-    () => buildMetric({ baseUrl: INDEX_BASE, operation: "getStockMarketIndex", field: "lstgMrktTotAmt", extraParams: "&idxNm=%EC%BD%94%EC%8A%A4%ED%94%BC", begin, end: today, label: "코스피시가총액" }),
   ];
   // data.go.kr가 동시 요청에 취약해 보여(임의의 호출이 간헐적으로 실패) 동시성을 2로 제한
-  const [deposit, credit, kospi, kosdaq, kospiMktCap] = await mapWithConcurrency(dataGoKrJobs, 2, async (job) => {
+  const [deposit, credit] = await mapWithConcurrency(dataGoKrJobs, 2, async (job) => {
     try {
       return await job();
     } catch (err) {
@@ -221,6 +234,26 @@ async function main() {
       return null;
     }
   });
+
+  // 코스피/코스닥 거래대금·시가총액: data.go.kr의 GetMarketIndexInfoService(기간조회)가
+  // 2026-12-11 무렵부터 "서비스가 존재하지 않거나 폐기됨"을 내서 KRX Open API
+  // (idx/kospi_dd_trd·kosdaq_dd_trd, 날짜별 스냅샷만 제공)로 이전. 로컬 캐시 파일에
+  // 누적해두고 매일 오늘자 1건만 추가 조회.
+  let kospi = null;
+  let kosdaq = null;
+  let kospiMktCap = null;
+  try {
+    const indexHistory = await updateIndexHistory({ historyPath: INDEX_HISTORY_PATH, krxApiKey: KRX_API_KEY, today });
+    writeFileSync(INDEX_HISTORY_PATH, JSON.stringify(indexHistory, null, 2));
+    const kospiSeries = seriesFor(indexHistory, "코스피").map((r) => ({ date: r.date, value: r.trdval }));
+    const kosdaqSeries = seriesFor(indexHistory, "코스닥").map((r) => ({ date: r.date, value: r.trdval }));
+    const kospiMktCapSeries = seriesFor(indexHistory, "코스피").map((r) => ({ date: r.date, value: r.mktcap }));
+    kospi = metricFromSeries(kospiSeries);
+    kosdaq = metricFromSeries(kosdaqSeries);
+    kospiMktCap = metricFromSeries(kospiMktCapSeries);
+  } catch (err) {
+    console.error(`코스피/코스닥 지수 히스토리 조회 실패(건너뜀): ${err.message}`);
+  }
 
   // 폴리마켓 조회는 KRX 대량 호출(아래) 전에 먼저 끝내둔다.
   // KRX 쪽에서 ~90회 가까운 연쇄 호출이 이어지는데, 그 뒤에 전혀 다른 호스트로
@@ -309,7 +342,10 @@ async function sendIpoOverheatSignal(today, dateLabel) {
 
   let krSection;
   try {
-    const kr = await buildKrIpoOverheatSignal(DATA_GO_KR_KEY, KRX_API_KEY, today);
+    // 메인 리포트에서 이미 당일자까지 갱신해둔 코스피 지수 캐시를 재사용(별도 호출 없음)
+    const indexHistory = JSON.parse(readFileSync(INDEX_HISTORY_PATH, "utf-8"));
+    const kospiSeries = seriesFor(indexHistory, "코스피");
+    const kr = await buildKrIpoOverheatSignal(kospiSeries, KRX_API_KEY, today);
     const trendArrow = kr.trendPp === null ? "" : kr.trendPp > 0 ? "▲개선" : kr.trendPp < 0 ? "▼악화" : "-횡보";
     krSection = `[한국] ${kr.zone} (상대강도 ${fmtPctP(kr.relStrengthPp)}, 1주전비 ${trendArrow} ${kr.trendPp !== null ? fmtPctP(kr.trendPp) : "N/A"})
   현대 UNICORN 포스트IPO액티브 3개월 ${fmtPct(kr.ipo3mReturn)} vs 코스피 3개월 ${fmtPct(kr.mkt3mReturn)}`;
