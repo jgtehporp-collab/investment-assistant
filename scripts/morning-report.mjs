@@ -371,36 +371,38 @@ ${krSection}`;
 async function sendOversoldScreener(today, dateLabel) {
   const tradingDates = await getRecentTradingDays(DATA_GO_KR_KEY, today, 30);
   const listsByMarket = {};
-  const failedMarkets = [];
+  const statusByMarket = {}; // "failed" | "empty" | "ok"
 
-  try {
-    listsByMarket["코스피"] = await buildOversoldList({ market: "KOSPI", krxApiKey: KRX_API_KEY, tradingDates });
-  } catch (err) {
-    console.error(`RSI스크리너 코스피 실패: ${err.message}`);
-    failedMarkets.push("코스피");
+  for (const [label, market] of [
+    ["코스피", "KOSPI"],
+    ["코스닥", "KOSDAQ"],
+  ]) {
+    try {
+      const list = await buildOversoldList({ market, krxApiKey: KRX_API_KEY, tradingDates });
+      listsByMarket[label] = list;
+      statusByMarket[label] = list.length === 0 ? "empty" : "ok";
+    } catch (err) {
+      // 코스닥은 KRX 데이터셋 권한이 없을 때가 있어(401) 그 경우 "조회 실패"로 명시
+      console.error(`RSI스크리너 ${label} 실패: ${err.message}`);
+      statusByMarket[label] = "failed";
+    }
   }
-
-  try {
-    listsByMarket["코스닥"] = await buildOversoldList({ market: "KOSDAQ", krxApiKey: KRX_API_KEY, tradingDates });
-  } catch (err) {
-    // 코스닥은 KRX 데이터셋 권한이 없을 때가 있어(401) 조용히 생략하고 코스피만으로라도 보냄
-    console.error(`RSI스크리너 코스닥 스킵(권한 또는 조회 실패): ${err.message}`);
-    failedMarkets.push("코스닥");
-  }
-
-  if (Object.keys(listsByMarket).length === 0) return;
 
   const combined = combineMarketOversoldLists(listsByMarket, { minPerMarket: 3, maxResults: 10 });
-  if (combined.length === 0) return;
-
   const lines = combined.map(
     (r, i) =>
       `${i + 1}. [${r.market}] ${r.name}(${r.code}) RSI ${r.rsi.toFixed(1)} | 시총 ${fmtJo(r.mktCap)} | 전일 ${fmtPct(r.flucRt)}`
   );
-  const failNote = failedMarkets.length > 0 ? `\n\n(${failedMarkets.join(", ")} 조회 실패 — 가능한 시장만 반영)` : "";
+
+  // 결과에 하나도 안 들어간 시장은 이유(종목 없음/조회 실패)를 명시
+  const noteLines = ["코스피", "코스닥"]
+    .filter((label) => !combined.some((r) => r.market === label))
+    .map((label) => `${label}: ${statusByMarket[label] === "failed" ? "조회 실패" : "조건 충족 종목 없음"}`);
+
+  const bodyLines = lines.length > 0 ? lines : ["조건을 충족하는 종목이 없습니다."];
   const screenerMessage = `${dateLabel} 주간 과매도(RSI14≤30) 스크리너 (시총 1조원 이상 또는 시총순위 300위 이내, 시장별 최소 3종목 보장)
 
-${lines.join("\n")}${failNote}`;
+${bodyLines.join("\n")}${noteLines.length > 0 ? `\n\n${noteLines.join("\n")}` : ""}`;
   console.log(screenerMessage);
   try {
     await sendTelegramMessage(TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, screenerMessage);
