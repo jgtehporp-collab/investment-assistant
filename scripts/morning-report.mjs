@@ -225,8 +225,8 @@ async function main() {
     () => buildMetric({ baseUrl: KOFIA_BASE, operation: "getSecuritiesMarketTotalCapitalInfo", field: "invrDpsgAmt", begin, end: today, label: "예탁금" }),
     () => buildMetric({ baseUrl: KOFIA_BASE, operation: "getGrantingOfCreditBalanceInfo", field: "crdTrFingWhl", begin, end: today, label: "신용잔고" }),
   ];
-  // data.go.kr가 동시 요청에 취약해 보여(임의의 호출이 간헐적으로 실패) 동시성을 2로 제한
-  const [deposit, credit] = await mapWithConcurrency(dataGoKrJobs, 2, async (job) => {
+  // data.go.kr가 동시 요청에 취약해 보여(임의의 호출이 간헐적으로 실패) 완전 순차 실행
+  const [deposit, credit] = await mapWithConcurrency(dataGoKrJobs, 1, async (job) => {
     try {
       return await job();
     } catch (err) {
